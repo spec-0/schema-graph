@@ -41,7 +41,7 @@ import { buildSchemaGraph } from "@spec0/schema-graph";
 
 const graph = buildSchemaGraph(specYamlOrJson);
 
-graph.schemas;    // [{ name, description, fields, references, referencedBy, cyclic, simple, raw }]
+graph.schemas;    // [{ name, description, fields, references, referencedBy, links, operationUsage, cyclic, simple, raw }]
 graph.operations; // [{ method, path, uses }]
 graph.edges;      // [{ from, to, kind: "references" | "uses" }]
 ```
@@ -131,6 +131,86 @@ view.routes; // [{ from, to, kind, points, label }]: every line's start, bends a
 roundedPath(view.routes[0].points); // an SVG path with rounded corners
 ```
 
+## Tree
+
+The same graph can be read as a tree, which is easier when you want a whole
+payload or everything a change would touch. A tree has a root, either a schema
+or an operation, and reads one of two ways:
+
+- **Contains** lists every field with its type and opens nested schemas in
+  place. Rooted at an operation, it lists the parameters, the request body and
+  each response.
+- **Used by** lists every field that holds the schema, and keeps going up until
+  it reaches the operations that send or return it.
+
+```
+GET /orders/{orderId}
+├─ path parameter orderId: string (uuid)
+├─ response 200: Order
+│  ├─ customer: Customer
+│  │  └─ recentOrders?: Order[]  ↺ cycle · the root
+│  └─ lineItems: LineItem[]
+│     └─ unitPrice: Money
+└─ response 404: Problem
+```
+
+Cycles are caught per path. A schema that is already on the way down from the
+root shows up as a `↺ cycle` leaf and doesn't open, so a spec with a long loop
+(Stripe has one through 97 schemas) still gives a finite tree. The same schema
+in a sibling branch isn't a cycle. When it's already open somewhere above, it
+shows `↑ above` and stays closed, unless you turn `collapseRepeats` off.
+
+In React:
+
+```tsx
+import { SchemaTreeView, type SchemaTreeHandle } from "@spec0/schema-graph/react";
+
+const tree = useRef<SchemaTreeHandle>(null);
+
+<SchemaTreeView
+  ref={tree}
+  graph={graph}
+  focus={focus}                 // a schema name or "GET /orders/{orderId}"
+  onFocusChange={setFocus}
+  direction={direction}         // "contains" | "usedBy"
+  onDirectionChange={setDirection}
+  onBack={goBack}
+  height="100%"
+/>
+
+tree.current?.openLevels(2);   // open two levels from the root
+tree.current?.asText();        // the visible rows as indented text
+```
+
+Arrow keys move and open or close rows. Enter focuses the row's schema, opens
+an operation's payload, or jumps to where a cycle closes. Tab switches
+direction and Backspace calls `onBack`. Rows are virtualised and a parent with
+a lot of children shows 40 at a time, so a schema used in hundreds of places
+stays quick. Each row is a `treeitem` with `aria-level` and `aria-expanded`.
+
+To offer the graph and the tree side by side, give both the same focus:
+`initialSchema` and `onSelectSchema` on the graph, `focus` and `onFocusChange`
+on the tree.
+
+Without React, the model is a few functions. Each `expand*` call returns one
+level of children, and `flattenTree` turns the open rows into a list:
+
+```ts
+import { buildSchemaGraph, treeRoot, defaultExpanded, flattenTree, treeAsText } from "@spec0/schema-graph";
+
+const graph = buildSchemaGraph(spec);
+const root = treeRoot(graph, "GET /orders/{orderId}");
+const expanded = defaultExpanded(graph, root, "contains");
+const rows = flattenTree(graph, root, { direction: "contains", expanded });
+console.log(treeAsText(rows, "contains"));
+```
+
+`describeType`, `fieldsOf` and `operationSlots` are there too, for building a
+different view. They read two things the graph now carries for every schema:
+`links`, one entry per field that refers to another schema (`lineItems[]` →
+`LineItem`), and `operationUsage`, the operations that name it and in which
+role (`request`, `parameter`, `response 200`).
+
 ## Theming
 
 The canvas reads CSS custom properties. Each one has a default, so if you set
@@ -148,6 +228,17 @@ nothing it still looks fine. Set them on any parent element:
 | `--sg-accent-ring` | Selection ring (needs its own value, because alpha can't be applied to a token) |
 | `--sg-panel-bg` | Detail panel and toggle chips |
 | `--sg-label-bg` | Behind edge labels (defaults to `--sg-node-bg`) |
+
+The tree reads `--sg-text`, `--sg-muted`, `--sg-accent`, `--sg-accent-ring` and
+`--sg-border` as well, plus a few of its own:
+
+| Property | What it colours |
+|---|---|
+| `--sg-guide` | The lines that join rows |
+| `--sg-row-hover`, `--sg-row-selected` | Row backgrounds |
+| `--sg-cycle`, `--sg-repeat` | The `↺ cycle` and `↑ above` labels |
+| `--sg-method-get`, `-post`, `-put`, `-patch`, `-delete` | HTTP methods |
+| `--sg-font-mono`, `--sg-font-sans` | Row text and labels |
 
 ## Schemas with no structure
 

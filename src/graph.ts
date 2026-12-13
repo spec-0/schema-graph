@@ -4,7 +4,10 @@ import type {
   FieldSummary,
   GraphEdge,
   OperationNode,
+  OperationRole,
+  OperationUsage,
   SchemaGraph,
+  SchemaLink,
   SchemaNode,
 } from "./types.js";
 
@@ -59,6 +62,7 @@ export function buildSchemaGraph(input: string | object, options?: BuildOptions)
   }
 
   const cyclic = findCyclicSchemas(references);
+  const usage = operationUsage(doc, schemasObj);
 
   const schemas: SchemaNode[] = Object.entries(schemasObj)
     .map(([name, schema]) => ({
@@ -69,6 +73,8 @@ export function buildSchemaGraph(input: string | object, options?: BuildOptions)
       fields: fieldSummaries(schema as Json),
       references: [...(references.get(name) ?? [])].sort(),
       referencedBy: [...(referencedBy.get(name) ?? [])].sort(),
+      links: schemaLinks(schema, schemasObj),
+      operationUsage: usage.get(name) ?? [],
       cyclic: cyclic.has(name),
       simple:
         fieldSummaries(schema as Json).length === 0 && (references.get(name)?.size ?? 0) === 0,
@@ -100,6 +106,7 @@ export function buildSchemaGraph(input: string | object, options?: BuildOptions)
     schemas,
     operations,
     edges,
+    document: doc,
   };
 }
 
@@ -275,6 +282,216 @@ export function typeLabel(schema: Json | undefined): string {
   if (typeof t !== "string") return schema.properties ? "object" : "unknown";
   if (typeof schema.format === "string") return `${t} (${schema.format})`;
   return t;
+}
+
+/** A JSON pointer segment, unescaped: `~1` is `/` and `~0` is `~`. */
+function decodePointer(segment: string): string {
+  let out = segment;
+  try {
+    out = decodeURIComponent(segment);
+  } catch {
+    // Not percent-encoded after all; use it as written.
+  }
+  return out.replace(/~1/g, "/").replace(/~0/g, "~");
+}
+
+/** Keywords that hold values, not schemas. A `$ref` inside an example is just text. */
+const NOT_SCHEMA = new Set([
+  "example",
+  "examples",
+  "enum",
+  "default",
+  "const",
+  "description",
+  "title",
+  "discriminator",
+  "xml",
+  "externalDocs",
+]);
+
+type LinkStep = { prop: string } | { items: true } | { map: true } | { comp: "allOf" | "anyOf" | "oneOf" };
+/** A path as a linked list, so going one level deeper doesn't copy it. */
+type LinkPath = { step: LinkStep; parent: LinkPath } | null;
+
+function linkField(path: LinkPath): { field: string; via?: SchemaLink["via"] } {
+  const steps: LinkStep[] = [];
+  for (let p = path; p; p = p.parent) steps.push(p.step);
+  steps.reverse();
+  let field = "";
+  let via: SchemaLink["via"];
+  for (const step of steps) {
+    // A composition counts only after the last property: an inline allOf member's
+    // own fields are plain fields of the schema, not references made through allOf.
+    if ("prop" in step) {
+      field += (field ? "." : "") + step.prop;
+      via = undefined;
+    } else if ("items" in step) field += "[]";
+    else if ("map" in step) field += "{}";
+    else via ??= step.comp;
+  }
+  if (!field) return { field: via === "allOf" ? "(extends)" : via ? "(one of)" : "(self)", via };
+  return { field, via };
+}
+
+/**
+ * Every field-level reference in one schema, with the path to the field.
+ *
+ * Iterative with a seen-set for the same reasons as `collectSchemaRefs`: a
+ * document can be circular or an aliased fan-out. An object reached twice is
+ * walked once, so a subtree shared by two fields reports its references under
+ * the first.
+ */
+function schemaLinks(schema: unknown, defined: Record<string, unknown>): SchemaLink[] {
+  const found: SchemaLink[] = [];
+  const seen = new WeakSet<object>();
+  const stack: Array<{ node: unknown; path: LinkPath }> = [{ node: schema, path: null }];
+  const deeper = (path: LinkPath, step: LinkStep): LinkPath => ({ step, parent: path });
+  while (stack.length > 0) {
+    const { node, path } = stack.pop()!;
+    if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    const obj = node as Json;
+    if (typeof obj.$ref === "string") {
+      if (obj.$ref.startsWith(SCHEMA_REF_PREFIX)) {
+        const to = decodePointer(obj.$ref.slice(SCHEMA_REF_PREFIX.length));
+        if (definesSchema(defined, to)) found.push({ ...linkField(path), to });
+      }
+      continue;
+    }
+    // Pushed in reverse so the stack hands them back in document order.
+    const next: Array<{ node: unknown; path: LinkPath }> = [];
+    for (const [key, value] of Object.entries(obj)) {
+      if (NOT_SCHEMA.has(key) || key.startsWith("x-")) continue;
+      if (key === "properties" && value && typeof value === "object") {
+        for (const [prop, sub] of Object.entries(value as Json)) next.push({ node: sub, path: deeper(path, { prop }) });
+      } else if (key === "items") {
+        next.push({ node: value, path: deeper(path, { items: true }) });
+      } else if (key === "additionalProperties" || key === "patternProperties") {
+        // patternProperties holds one schema per pattern; each is a map value.
+        const values = key === "patternProperties" && value && typeof value === "object" ? Object.values(value as Json) : [value];
+        for (const sub of values) next.push({ node: sub, path: deeper(path, { map: true }) });
+      } else if (key === "allOf" || key === "anyOf" || key === "oneOf") {
+        if (Array.isArray(value)) for (const sub of value) next.push({ node: sub, path: deeper(path, { comp: key }) });
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        next.push({ node: value, path });
+      }
+    }
+    for (let i = next.length - 1; i >= 0; i -= 1) stack.push(next[i]!);
+  }
+
+  const unique: SchemaLink[] = [];
+  const keys = new Set<string>();
+  for (const link of found) {
+    const key = `${link.field}\u0000${link.to}`;
+    if (keys.has(key)) continue;
+    keys.add(key);
+    unique.push(link);
+  }
+  // A nullable field is often an anyOf with one schema and a null in it. Name the
+  // composition only when the field really offers a choice.
+  const perField = new Map<string, number>();
+  for (const link of unique) perField.set(link.field, (perField.get(link.field) ?? 0) + 1);
+  return unique.map((link) => {
+    const count = perField.get(link.field) ?? 1;
+    if (link.via === "allOf") return { field: link.field, to: link.to, via: "allOf" };
+    if (link.via && count > 1) return { field: link.field, to: link.to, via: link.via, alternatives: count };
+    return { field: link.field, to: link.to };
+  });
+}
+
+/** Follow a local `$ref` like `#/components/responses/Problem`. */
+export function resolvePointer(doc: unknown, ref: string): unknown {
+  if (!ref.startsWith("#/")) return undefined;
+  let current: unknown = doc;
+  for (const part of ref.slice(2).split("/")) {
+    if (!current || typeof current !== "object") return undefined;
+    const key = decodePointer(part);
+    if (!Object.prototype.hasOwnProperty.call(current, key)) return undefined;
+    current = (current as Json)[key];
+  }
+  return current;
+}
+
+/**
+ * Schemas an operation fragment names directly. A `$ref` into another part of
+ * `components` (a shared parameter, request body or response) is followed; a
+ * schema's own references are not, since those are the schema's fields.
+ */
+function schemasNamedIn(doc: Json, fragment: unknown): Set<string> {
+  const out = new Set<string>();
+  const seen = new WeakSet<object>();
+  const followed = new Set<string>();
+  const stack: unknown[] = [fragment];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const child of node) stack.push(child);
+      continue;
+    }
+    const obj = node as Json;
+    if (typeof obj.$ref === "string") {
+      if (obj.$ref.startsWith(SCHEMA_REF_PREFIX)) {
+        out.add(decodePointer(obj.$ref.slice(SCHEMA_REF_PREFIX.length)));
+      } else if (obj.$ref.startsWith("#/components/") && !followed.has(obj.$ref)) {
+        followed.add(obj.$ref);
+        stack.push(resolvePointer(doc, obj.$ref));
+      }
+      continue;
+    }
+    for (const [key, value] of Object.entries(obj)) {
+      if (key === "example" || key === "examples" || key.startsWith("x-")) continue;
+      stack.push(value);
+    }
+  }
+  return out;
+}
+
+/** For each schema, the operations that name it directly and in which roles. */
+function operationUsage(doc: Json, defined: Record<string, unknown>): Map<string, OperationUsage[]> {
+  const usage = new Map<string, OperationUsage[]>();
+  const paths = doc.paths;
+  if (!paths || typeof paths !== "object") return usage;
+  const entries: Array<{ path: string; method: string; roles: Map<string, OperationRole[]> }> = [];
+  for (const [path, item] of Object.entries(paths as Json)) {
+    if (!item || typeof item !== "object") continue;
+    const shared = Array.isArray((item as Json).parameters) ? ((item as Json).parameters as unknown[]) : [];
+    for (const [method, op] of Object.entries(item as Json)) {
+      if (!HTTP_METHODS.has(method.toLowerCase()) || !op || typeof op !== "object") continue;
+      const operation = op as Json;
+      const roles = new Map<string, OperationRole[]>();
+      const add = (names: Set<string>, role: OperationRole) => {
+        for (const name of names) {
+          if (!definesSchema(defined, name)) continue;
+          const list = roles.get(name) ?? [];
+          if (!list.includes(role)) list.push(role);
+          roles.set(name, list);
+        }
+      };
+      const own = Array.isArray(operation.parameters) ? (operation.parameters as unknown[]) : [];
+      add(schemasNamedIn(doc, [...shared, ...own]), "parameter");
+      add(schemasNamedIn(doc, operation.requestBody), "request");
+      const responses = operation.responses;
+      if (responses && typeof responses === "object") {
+        for (const [code, response] of Object.entries(responses as Json)) {
+          add(schemasNamedIn(doc, response), `response ${code}`);
+        }
+      }
+      entries.push({ path, method: method.toUpperCase(), roles });
+    }
+  }
+  entries.sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method));
+  for (const entry of entries) {
+    for (const [name, roles] of entry.roles) {
+      const list = usage.get(name) ?? [];
+      list.push({ operation: `${entry.method} ${entry.path}`, roles });
+      usage.set(name, list);
+    }
+  }
+  return usage;
 }
 
 function stringOrUndefined(value: unknown): string | undefined {
